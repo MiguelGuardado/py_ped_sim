@@ -4,10 +4,12 @@ import argparse
 import os
 import sys
 import glob
+import numpy as np
 import pandas as pd
 import time
 from concurrent.futures import ThreadPoolExecutor
-from run_single_family_broadening import find_founders
+from run_single_family_broadening import (find_founders, load_family, write_family,
+                                          join_families, NoSubstituteError)
 
 """
 run_full_family_broadening.py takes in a main family or simulates a main family.
@@ -18,8 +20,10 @@ If a main family is supplied (-mf), the root-founder generation must be omitted
 from the -y flag.
 
 Parallelism: the satellite families are independent, so they are simulated
-concurrently; the joins that follow stay sequential because each one reads the
-joint family produced by the previous join. Concurrency is chosen automatically
+concurrently; the joins that follow stay sequential because each one builds on the
+joint family produced by the previous join. Joins run in memory (join_families from
+run_single_family_broadening.py), so the growing pedigree is never re-read from disk;
+the -o files are written once per round as a checkpoint and again at the end. Concurrency is chosen automatically
 (no flag): it uses the CPUs actually available to this process (affinity-aware,
 so it respects an HPC scheduler's allocation). Override with the PED_SIM_JOBS or
 SLURM_CPUS_PER_TASK environment variable if you want to cap or force it (set to 1
@@ -41,20 +45,27 @@ ex: python run_ped_sim.py -t run_full_family_broadening -c ipumps_sibship_dist.t
 # retry ceiling shared by every "simulate a family until it joins" loop
 MAX_JOIN_TRIES = 10
 
-# Pass 1 gives every main-family founder two parents, but only ONE of those two
-# (the satellite descendant) has parents of its own -- the other is the
-# satellite's married-in founder, who has none. That shortfall propagates down:
-# main-family individuals in the deepest generation end up with 6
-# great-grandparents instead of 8, and the founders themselves get 2
-# grandparents instead of 4. Pass 2 extends exactly those parentless parents --
-# and nothing beyond them -- which closes both gaps at bounded cost.
-# Set False to skip pass 2 and keep only the single broadening pass.
-EXTEND_FOUNDER_PARENTS = True
+# Pass 1 gives every main-family founder two parents, but a satellite only carries
+# ONE full ancestral line: at every generation above the substitute, the person who
+# married into the satellite has no parents. So after pass 1 a founder has 2
+# parents but only 2 of 4 grandparents with parents, 4 of 8 great-grandparents, ...
+#
+# Completion rounds fix this: each round attaches a satellite to every parentless,
+# real-Gen ANCESTOR of the main family (a person with main-family descendants), and
+# repeats until none are left. Every join moves at least one generation older and the
+# years run out at the NA root generation, so this always terminates. Cost scales with
+# the number of founders and their depth below the root generation, roughly
+# 2^(k-1) joins for a founder k generations below it.
+#
+# Only ancestors are extended. People who married into a satellite's side branches
+# (an aunt's spouse, a cousin's spouse) stay parentless by design: extending them too
+# never converges (measured 44 -> 696 -> 7,606 individuals with 1,512 still outstanding).
+# Set False to keep only the single broadening pass.
+COMPLETE_ANCESTRY = True
 
 SCRIPT_DIR = 'scripts'
 SIM_PED = os.path.join(SCRIPT_DIR, 'sim_pedigree.py')
 SIM_PED_V2 = os.path.join(SCRIPT_DIR, 'sim_pedigree_v2.py')
-JOIN = os.path.join(SCRIPT_DIR, 'run_single_family_broadening.py')
 
 # record start time
 start = time.time()
@@ -91,6 +102,10 @@ def load_args():
                         help='True/False: keep the simulated satellite families that were '
                              'attached to the main family (default False, i.e. delete them '
                              'after joining). Bare -k also means True.')
+    parser.add_argument('-s', '--seed', type=int, default=None,
+                        help='Random seed. With a seed, every satellite simulation and every '
+                             'substitute choice gets its own seed derived from it, so the '
+                             'whole broadening is reproducible run to run (default: random).')
     return parser.parse_args()
 
 
@@ -104,19 +119,34 @@ def run(args, **kwargs):
     return subprocess.run(args, **kwargs)
 
 
-def sim_ped_cmd(years_args, census, out_prefix):
-    return [sys.executable, SIM_PED, *years_args, '-c', census, '-o', out_prefix]
+def sim_ped_cmd(years_args, census, out_prefix, seed=None):
+    seed_args = [] if seed is None else ['-s', str(seed)]
+    return [sys.executable, SIM_PED, *years_args, '-c', census, '-o', out_prefix, *seed_args]
 
 
-def sim_ped_v2_cmd(years_args, census, out_prefix):
-    return [sys.executable, SIM_PED_V2, *years_args, '-c', census, '-o', out_prefix]
+def sim_ped_v2_cmd(years_args, census, out_prefix, seed=None):
+    seed_args = [] if seed is None else ['-s', str(seed)]
+    return [sys.executable, SIM_PED_V2, *years_args, '-c', census, '-o', out_prefix,
+            *seed_args]
 
 
-def join_cmd(n1_prefix, scratch_fam, out_prefix, founder):
-    return [sys.executable, JOIN,
-            '-n1', f'{n1_prefix}.nx', '-n2', f'{scratch_fam}.nx',
-            '-pr1', f'{n1_prefix}_profiles.txt', '-pr2', f'{scratch_fam}_profiles.txt',
-            '-o', out_prefix, '-cf', str(founder)]
+def derive_seed(seed, *keys):
+    '''
+    Derive an independent child seed from the user's --seed and integer keys (e.g. the
+    satellite index and the attempt number). Each simulation gets its own seed that
+    depends only on these keys -- not on thread scheduling -- so parallel runs are
+    reproducible. Returns None when no seed was given (fully random behavior).
+    '''
+    if seed is None:
+        return None
+    return int(np.random.SeedSequence([seed, *keys]).generate_state(1)[0] % (2**31 - 1))
+
+
+def substitute_rng(seed, fam_index, attempt):
+    '''Random generator for choosing the substitute in one join attempt.'''
+    if seed is None:
+        return np.random.default_rng()
+    return np.random.default_rng([seed, fam_index, attempt, 1])
 
 
 def pick_n_jobs(n_tasks):
@@ -205,96 +235,197 @@ def validate_generations(profiles_path, years):
         )
 
 
-def simulate_main_family(years_args, census, out_prefix, n_years):
+def simulate_main_family(years_args, census, out_prefix, n_years, seed=None):
     '''
     Simulate a main family until it has at least as many generations as the user
     requested, then return its networkx graph. Writes {out_prefix}.nx and
     {out_prefix}_profiles.txt (this is the -mo output).
     '''
-    num_gen = 0
+    num_gen, attempt = 0, 0
     while num_gen < n_years:
-        run(sim_ped_v2_cmd(years_args, census, out_prefix))
+        attempt += 1
+        # keys well above any satellite index keep main-family seeds distinct
+        run(sim_ped_v2_cmd(years_args, census, out_prefix,
+                           derive_seed(seed, 10**9, attempt)))
         graph = nx.read_edgelist(f'{out_prefix}.nx', create_using=nx.DiGraph())
         num_gen = fam_check_gen(f'{out_prefix}_profiles.txt')
         print('main family created')
     return graph
 
 
-def simulate_satellite(years_args, census, scratch_fam):
-    '''Simulate one satellite family into {scratch_fam}.nx / _profiles.txt.'''
-    run(sim_ped_cmd(years_args, census, scratch_fam), capture_output=True)
-
-
-def frontier_founders(joint_prefix, original_founders):
+def simulate_satellite(years_args, census, scratch_fam, seed=None):
     '''
-    Return the parents of the original main-family founders that are themselves
-    still parentless -- i.e. the married-in founder each satellite brought along
-    in pass 1. These are exactly the individuals whose missing parents cause the
-    deepest generation to have 6 great-grandparents instead of 8.
+    Simulate one satellite family into {scratch_fam}.nx / _profiles.txt and return it
+    as a DiGraph with Sex/Gen attributes, or None if the simulation wrote nothing.
+    '''
+    run(sim_ped_cmd(years_args, census, scratch_fam, seed), capture_output=True)
+    if not os.path.exists(f'{scratch_fam}.nx'):
+        return None
+    return load_family(f'{scratch_fam}.nx', f'{scratch_fam}_profiles.txt')
 
-    Extending only this set keeps the cost bounded (one satellite per founder,
-    ~7 on test_fam). Recursively extending every newly created founder instead
-    does not converge -- measured 44 -> 696 -> 7,606 individuals over two rounds
-    with 1,512 founders still outstanding.
+
+def presimulate(years_args, census, scratch_prefix, first_index, n, seed=None):
+    '''Simulate n independent satellites in parallel; returns them in index order.'''
+    with ThreadPoolExecutor(max_workers=pick_n_jobs(n)) as pool:
+        # list() forces evaluation so any worker exception propagates here
+        return list(pool.map(
+            lambda k: simulate_satellite(years_args, census,
+                                         f'{scratch_prefix}_fam{first_index + k}',
+                                         derive_seed(seed, first_index + k, 1)),
+            range(n)))
+
+
+def _has_real_gen(G, node):
+    '''True if node has a real generation (not NA, i.e. not a satellite root founder).'''
+    return not pd.isna(G.nodes[node].get('Gen', float('nan')))
+
+
+def frontier_ancestors(G, main_nodes):
+    '''
+    Return every parentless individual with a real generation who is an ANCESTOR of
+    the original main family (or a main-family founder itself). These are the people
+    whose missing parents leave a main-family member with fewer than 2^k ancestors
+    k generations up.
+
+    Restricting to ancestors is what keeps this bounded: people who married into a
+    satellite's side branches are parentless too, but they have no main-family
+    descendants and are deliberately left alone.
 
     Individuals whose generation is NA (a satellite's root founders) are skipped:
     they sit at the top of the pedigree, with no earlier generation to sample from.
     '''
-    G = nx.read_edgelist(f'{joint_prefix}.nx', create_using=nx.DiGraph())
-    prof = pd.read_csv(f'{joint_prefix}_profiles.txt', sep='\t')
-    gen_by_id = dict(zip(prof['ID'].astype(str), prof['Gen'].astype(str)))
-
-    def has_real_gen(node):
-        return gen_by_id.get(str(node), 'NA').strip() not in ('NA', 'nan', '')
-
-    frontier = []
-    for f in original_founders:
-        if f not in G:
-            continue
-        for parent in G.predecessors(f):
-            if (G.in_degree(parent) == 0 and has_real_gen(parent)
-                    and parent not in frontier):
-                frontier.append(parent)
-    return frontier
+    present = [n for n in main_nodes if n in G]
+    ancestors = set(present)
+    for n in present:
+        ancestors |= nx.ancestors(G, n)
+    return sorted((n for n in ancestors if G.in_degree(n) == 0 and _has_real_gen(G, n)),
+                  key=int)
 
 
-def simulate_and_join(years_args, census, scratch_prefix, fam_index,
-                      n1_prefix, out_prefix, founder, presimulated=False,
-                      keep_families=False):
+def check_ancestry_complete(G, main_nodes):
     '''
-    Attach a satellite family onto `founder`, retrying with a fresh simulation
-    until the join succeeds or the retry ceiling is hit. When `presimulated` is
-    True the first attempt reuses the satellite already generated in the parallel
-    pre-simulation phase; every retry simulates a new one. Scratch files are
-    removed on success.
+    Report whether every main-family member has complete ancestry: every ancestor
+    with a real generation has exactly 2 parents, all the way up to the NA root
+    generation. Also reports single-parent individuals and disconnected pieces,
+    neither of which should exist. Prints a summary; returns True if complete.
+    '''
+    incomplete = []
+    for n in main_nodes:
+        if n not in G:
+            continue
+        level = {n}
+        while level:
+            real = [c for c in level if _has_real_gen(G, c)]
+            if any(G.in_degree(c) != 2 for c in real):
+                incomplete.append(n)
+                break
+            level = {p for c in real for p in G.predecessors(c)}
+    single_parent = sum(1 for n in G if G.in_degree(n) == 1)
+    pieces = nx.number_weakly_connected_components(G)
+    print(f'Ancestry check: {G.number_of_nodes()} individuals, {pieces} connected '
+          f'piece(s), {single_parent} with a single parent, '
+          f'{len(incomplete)} main-family member(s) with incomplete ancestry')
+    if incomplete:
+        print(f'  incomplete: {sorted(incomplete, key=int)}')
+    return not incomplete and single_parent == 0 and pieces == 1
 
-      n1_prefix  : prefix of the pedigree we are attaching TO
-                   (the main family for the first founder, then the growing
-                    joint family for every founder after that)
-      out_prefix : the joint-family output prefix (-o), always written here
+
+def attach_satellite(G, satellite, years_args, census, scratch_prefix, fam_index,
+                     out_prefix, founder, keep_families=False, seed=None):
+    '''
+    Attach a satellite family onto `founder` of the in-memory pedigree G (modified in
+    place). The first attempt uses `satellite`, pre-simulated in parallel; whenever it
+    has no descendant in the founder's generation a fresh one is simulated, up to
+    MAX_JOIN_TRIES. Scratch files are removed (or kept with -k) on success.
     '''
     scratch_fam = f'{scratch_prefix}_fam{fam_index}'
-    result = None
+    n_before = G.number_of_nodes()
+    last_err = 'satellite simulation produced no family'
     for attempt in range(1, MAX_JOIN_TRIES + 1):
-        if not (attempt == 1 and presimulated):
-            simulate_satellite(years_args, census, scratch_fam)
-        result = run(join_cmd(n1_prefix, scratch_fam, out_prefix, founder),
-                     capture_output=True)
-        if result.returncode != 1:
-            print(f'connection successful for fam{fam_index} at founder {founder}')
-            if keep_families:
-                for path in retain_satellite(scratch_fam, out_prefix, founder):
-                    print(f'  kept satellite family: {path}')
+        if satellite is None or attempt > 1:
+            satellite = simulate_satellite(years_args, census, scratch_fam,
+                                           derive_seed(seed, fam_index, attempt))
+        if satellite is not None:
+            try:
+                _, sub = join_families(G, satellite, founder,
+                                       rng=substitute_rng(seed, fam_index, attempt))
+            except NoSubstituteError as err:
+                last_err = str(err)
             else:
-                _safe_remove(f'{scratch_fam}.nx', f'{scratch_fam}_profiles.txt')
-            return
+                print(f'connection successful for fam{fam_index} at founder {founder} '
+                      f'(substitute {sub}, +{G.number_of_nodes() - n_before} individuals)')
+                if keep_families:
+                    for path in retain_satellite(scratch_fam, out_prefix, founder):
+                        print(f'  kept satellite family: {path}')
+                else:
+                    _safe_remove(f'{scratch_fam}.nx', f'{scratch_fam}_profiles.txt')
+                return
         print(f'creating new fam (attempt {attempt}) for founder {founder}')
-    # surface the underlying error so exhaustion is not silent
-    last_err = (result.stderr or b'').decode(errors='replace').strip() if result else ''
     sys.exit(
         f'ERROR: could not attach a family to founder {founder} after '
-        f'{MAX_JOIN_TRIES} tries.\nLast error from run_single_family_broadening:\n{last_err}'
+        f'{MAX_JOIN_TRIES} tries.\nLast error: {last_err}'
     )
+
+
+def broaden_family(main_family, founders, years_args, census, scratch_prefix,
+                   out_prefix, seed=None, keep_families=False,
+                   complete_ancestry=COMPLETE_ANCESTRY, max_rounds=None):
+    '''
+    Broaden main_family in memory and return (G, n_attached).
+
+      pass 1           : attach one satellite at every main-family founder
+      completion rounds: (if complete_ancestry) attach a satellite at every parentless,
+                         real-Gen ancestor of the main family, round after round, until
+                         every main-family member has complete ancestry to the NA roots
+
+    main_family is not modified; G starts as a copy of it. {out_prefix}.nx and
+    {out_prefix}_profiles.txt are written after pass 1 and after every round as a
+    checkpoint. Importable, so a notebook can run pass 1 alone (complete_ancestry=False).
+    '''
+    main_nodes = list(main_family.nodes())
+
+    # ---- parallel phase: satellite families are independent, so simulate them at once
+    n_founders = len(founders)
+    print(f'Pre-simulating {n_founders} satellite families with '
+          f'{pick_n_jobs(n_founders)} parallel worker(s)')
+    satellites = presimulate(years_args, census, scratch_prefix, 0, n_founders, seed)
+
+    # ---- sequential phase: joins are ordered (each builds on the previous joint
+    # family), but they all happen in memory on one growing graph
+    G = main_family.copy()
+    for fam_index, (founder, sat) in enumerate(zip(founders, satellites)):
+        attach_satellite(G, sat, years_args, census, scratch_prefix, fam_index,
+                         out_prefix=out_prefix, founder=founder,
+                         keep_families=keep_families, seed=seed)
+    del satellites
+    write_family(G, out_prefix)            # checkpoint: pass 1 done
+    n_attached = n_founders
+
+    # ---- completion rounds: extend every parentless ancestor of the main family
+    # until all main-family members have complete ancestry back to the NA roots
+    if complete_ancestry:
+        # each round reaches at least one generation older; the cap is only a guard
+        if max_rounds is None:
+            max_rounds = len(years_args) + 1
+        for rnd in range(1, max_rounds + 1):
+            frontier = frontier_ancestors(G, main_nodes)
+            if not frontier:
+                break
+            print(f'Completion round {rnd}: extending {len(frontier)} parentless '
+                  f'ancestor(s) of the main family')
+            satellites = presimulate(years_args, census, scratch_prefix,
+                                     n_attached, len(frontier), seed)
+            for k, (anc, sat) in enumerate(zip(frontier, satellites)):
+                attach_satellite(G, sat, years_args, census, scratch_prefix,
+                                 n_attached + k, out_prefix=out_prefix, founder=anc,
+                                 keep_families=keep_families, seed=seed)
+            del satellites
+            n_attached += len(frontier)        # keep scratch names unique across rounds
+            write_family(G, out_prefix)        # checkpoint after every round
+        else:
+            if frontier_ancestors(G, main_nodes):
+                print(f'WARNING: ancestry still incomplete after {max_rounds} rounds')
+    return G, n_attached
 
 
 def _safe_remove(*paths):
@@ -361,6 +492,7 @@ if __name__ == '__main__':
     u_output = user_args.output_prefix
     u_mo = user_args.main_family_output_prefix
     u_keep = user_args.keep_families
+    u_seed = user_args.seed
 
     # intermediates live under their own prefix so -o only ever names the final result
     scratch_prefix = f'{u_output}_scratch'
@@ -376,7 +508,8 @@ if __name__ == '__main__':
     if supplied_main_family:
         # normalize once: strip .nx so {prefix}.nx / {prefix}_profiles.txt are always correct
         main_family_filepath = u_main_family.replace('.nx', '')
-        main_family = nx.read_edgelist(f'{main_family_filepath}.nx', create_using=nx.DiGraph())
+        main_family = load_family(f'{main_family_filepath}.nx',
+                                  f'{main_family_filepath}_profiles.txt')
 
         # generation-based check (matches the check used on the simulated path)
         if fam_check_gen(f'{main_family_filepath}_profiles.txt') < len(u_years):
@@ -387,7 +520,11 @@ if __name__ == '__main__':
             print('note: -mo is ignored when a main family is supplied via -mf')
     else:
         main_family_filepath = u_mo
-        main_family = simulate_main_family(years_args, u_census, u_mo, len(u_years))
+        simulate_main_family(years_args, u_census, u_mo, len(u_years), seed=u_seed)
+        main_family = load_family(f'{u_mo}.nx', f'{u_mo}_profiles.txt')
+
+    # every individual of the original main family; completion rounds extend their ancestors
+    main_nodes = list(main_family.nodes())
 
     # non-root founders to broaden upon (assumes the first two founders are the roots)
     founders = find_founders(main_family)
@@ -398,48 +535,15 @@ if __name__ == '__main__':
     # every generation in the family (all years, not just founders') must be requested
     validate_generations(f'{main_family_filepath}_profiles.txt', u_years)
 
-    # ---- parallel phase: satellite families are independent, so simulate them at once
-    n_founders = len(founders)
-    n_jobs = pick_n_jobs(n_founders)
-    print(f'Pre-simulating {n_founders} satellite families with {n_jobs} parallel worker(s)')
-    with ThreadPoolExecutor(max_workers=n_jobs) as pool:
-        # list() forces evaluation so any worker exception propagates here
-        list(pool.map(
-            lambda i: simulate_satellite(years_args, u_census, f'{scratch_prefix}_fam{i}'),
-            range(n_founders)))
-
-    # ---- sequential phase: joins must be ordered (each reads the previous joint family)
+    if u_seed is not None:
+        print(f'Seed: {u_seed}')
     try:
-        # first founder: attach onto the main family, producing the joint family (-o)
-        simulate_and_join(years_args, u_census, scratch_prefix, 0,
-                          n1_prefix=main_family_filepath, out_prefix=u_output,
-                          founder=founders[0], presimulated=True, keep_families=u_keep)
-
-        # remaining founders: attach onto the growing joint family so the main family is preserved
-        for fam_index, founder in enumerate(founders[1:], start=1):
-            simulate_and_join(years_args, u_census, scratch_prefix, fam_index,
-                              n1_prefix=u_output, out_prefix=u_output,
-                              founder=founder, presimulated=True, keep_families=u_keep)
-
-        # ---- pass 2: extend the parentless parents pass 1 introduced, so the
-        # deepest generation gets 8 great-grandparents (not 6) and the
-        # main-family founders themselves get 4 grandparents (not 2)
-        if EXTEND_FOUNDER_PARENTS:
-            frontier = frontier_founders(u_output, founders)
-            if frontier:
-                print(f'Second pass: extending {len(frontier)} parentless founder '
-                      f'parent(s) to complete the great-grandparent generation')
-                offset = n_founders
-                with ThreadPoolExecutor(max_workers=pick_n_jobs(len(frontier))) as pool:
-                    list(pool.map(
-                        lambda k: simulate_satellite(
-                            years_args, u_census, f'{scratch_prefix}_fam{offset + k}'),
-                        range(len(frontier))))
-                for k, parent in enumerate(frontier):
-                    simulate_and_join(years_args, u_census, scratch_prefix, offset + k,
-                                      n1_prefix=u_output, out_prefix=u_output,
-                                      founder=parent, presimulated=True,
-                                      keep_families=u_keep)
+        G, n_attached = broaden_family(main_family, founders, years_args, u_census,
+                                       scratch_prefix, u_output, seed=u_seed,
+                                       keep_families=u_keep)
+        print(f'Satellites attached in total: {n_attached}')
+        check_ancestry_complete(G, main_nodes)
+        write_family(G, u_output)
     finally:
         cleanup(scratch_prefix, out_prefix=u_output, keep_families=u_keep)
 

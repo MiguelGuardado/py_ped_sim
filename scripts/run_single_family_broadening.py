@@ -3,6 +3,7 @@ import numpy as np
 import argparse
 import pandas as pd
 import math
+import sys
 from networkx.relabel import convert_node_labels_to_integers
 from networkx.algorithms.operators.binary import disjoint_union
 from networkx.algorithms.traversal.depth_first_search import dfs_predecessors
@@ -31,34 +32,36 @@ def load_args():
     
 def replace_nodes(family1, family2,  node1, node2):
   '''
-  This fucntion takes 2 pedigrees on the same graph (family1 and family2) and 2 nodes (node1 and node2) 
-  to make a connection 
-  node1 replces nodes2 
-  keep predecessors of node 1
-  keep successors of node 2 but removes successors 
+  Connect two pedigrees that already sit on the same graph (family1 = the composed
+  graph, family2 = the relabeled satellite) by having node1 (the main-family founder)
+  take the place of node2 (the satellite substitute).
+
+    keep : node2's parents, who become node1's parents, plus every other satellite
+           relative connected through them (node2's siblings, aunts/uncles, cousins...)
+    drop : node2, ALL of node2's satellite descendants (not just its children), and
+           every parent of those descendants (node2's spouse(s) and the descendants'
+           spouses). node1 already has its own spouse and children in the main family.
+
+  Removing only node2's children used to leave its grandchildren behind with a single
+  parent, as fragments disconnected from the main family. As a final guard, anything
+  no longer connected to node1 is removed, so the result is always one pedigree.
   '''
-  #print(family2.nodes())
   n2_pred = list(family2.predecessors(node2))
-  #print('predecessors of node2: ', n2_pred)
-  replacement = []
-  #print(replacement)
-  remove = [node2]
-  #add children to remove
-  remove += list(family2.successors(node2))
-  # adds all spouces to the list 'remove' 
-  for i in list(family2.successors(node2)):
-      remove += list(family2.predecessors(i))
-  #set new list without duplicates  
-  new_remove = [*set(remove)]    
-  #print('removed node: ', new_remove)
-  for i in n2_pred:
-    replacement.append((i, node1))
-  
+  desc = nx.descendants(family2, node2)
+  remove = {node2} | desc | {p for c in desc for p in family2.predecessors(c)}
+
+  replacement = [(p, node1) for p in n2_pred]
   family1.add_edges_from(replacement)
-  new_remove += list(nx.isolates(family1))
+  family1.remove_nodes_from(remove)
+
+  # drop every piece that is not connected to the main family (node1's component)
+  keep = nx.node_connected_component(family1.to_undirected(as_view=True), node1)
+  stray = [n for n in family1.nodes() if n not in keep]
+  family1.remove_nodes_from(stray)
+
   print('Connections: ', replacement)
-  family1.remove_nodes_from(new_remove)
-  print('removed nodes: ', new_remove)
+  print(f'removed nodes: {len(remove)} from the substitute line, '
+        f'{len(stray)} disconnected')
 
 def find_founders(fam_pedigree):
     '''
@@ -110,79 +113,84 @@ def set_attributes(family, attributes):
     gen_dict = dict(zip(attributes['ID'].astype(str).to_numpy(), attributes['Gen'].to_numpy()))
     nx.set_node_attributes(family, values=sex_dict, name="Sex")
     nx.set_node_attributes(family, values=gen_dict, name="Gen")
-  
+
+
+class NoSubstituteError(ValueError):
+    '''The satellite has no descendant in the founder's generation to substitute.'''
+
+
+def load_family(nx_path, profiles_path):
+    '''Read a pedigree (.nx) and its profiles into a DiGraph with Sex/Gen node attributes.'''
+    family = nx.read_edgelist(nx_path, create_using=nx.DiGraph())
+    set_attributes(family, pd.read_csv(profiles_path, sep='\t'))
+    return family
+
+
+def write_family(family, output_prefix):
+    '''Write {output_prefix}.nx and {output_prefix}_profiles.txt (ID, Sex, Gen).'''
+    nx.write_edgelist(family, f'{output_prefix}.nx')
+    rows = [(n, d.get('Sex'), d.get('Gen')) for n, d in family.nodes(data=True)]
+    pd.DataFrame(rows, columns=['ID', 'Sex', 'Gen']).to_csv(
+        f'{output_prefix}_profiles.txt', sep='\t', index=False)
+
+
+def join_families(main_family, sub_family, chosen_founder, chosen_sub=None, rng=np.random):
+    '''
+    Attach sub_family (a satellite) onto chosen_founder of main_family, in memory.
+
+    Both graphs must carry 'Sex' and 'Gen' node attributes (see load_family). The
+    satellite is relabeled above main_family's highest ID, a substitute is chosen
+    among its descendants in the founder's generation (at random unless chosen_sub
+    is given), and replace_nodes makes the founder take the substitute's place.
+
+    main_family is modified IN PLACE and also returned; sub_family is not modified.
+    Returns (main_family, substitute_id). Raises NoSubstituteError when the satellite
+    has no descendant in the founder's generation -- simulate a new satellite and retry.
+    '''
+    founder_gen = int(main_family.nodes[chosen_founder]['Gen'])
+    new_sub_family = relabel_family(main_family, sub_family)
+    descendants = find_descendants(new_sub_family)
+    candidates = [n for n in descendants
+                  if int(new_sub_family.nodes[n]['Gen']) == founder_gen]
+    if chosen_sub is None:
+        if not candidates:
+            raise NoSubstituteError(
+                f'satellite has no descendant in generation {founder_gen} '
+                f'to substitute for founder {chosen_founder}')
+        chosen_sub = str(rng.choice(candidates))
+    elif chosen_sub not in descendants:
+        # an explicit -cs (relabeled ID) only has to be a descendant, as before
+        raise NoSubstituteError(
+            f'individual {chosen_sub} is not a suitable substitute; options: {descendants}')
+
+    main_family.add_nodes_from(new_sub_family.nodes(data=True))
+    main_family.add_edges_from(new_sub_family.edges())
+    replace_nodes(main_family, new_sub_family, chosen_founder, chosen_sub)
+    return main_family, chosen_sub
+
+
 if __name__== '__main__':
     user_args = load_args()
-      
-    #Load in pedigrees and apply the atributes 
-    main_family = nx.read_edgelist(f'{user_args.family1}', create_using = nx.DiGraph())
-    sub_family = nx.read_edgelist(f'{user_args.family2}', create_using = nx.DiGraph())
-    profile1 = pd.read_csv(f'{user_args.profiles1}', sep='\t')
-    profile2 = pd.read_csv(f'{user_args.profiles2}', sep='\t')
-    u_output = user_args.output_prefix
-    set_attributes(main_family, profile1)
-    set_attributes(sub_family, profile2)
-    
-    #loads in chosen founders and substitutes
-    chosen_founder = user_args.chosen_founder
-    chosen_sub = user_args.chosen_sub
-    
-    #finds founders and chooses one randomly if one is not specified
-    main_founders = find_founders(main_family)
-    
-    #filters out root founders or founders with no generation
-    for indiv in main_founders:
-        remove_these = []
 
-        if math.isnan(nx.get_node_attributes(main_family, name = 'Gen')[indiv]):
-            remove_these.append(indiv)
-        main_founders = [i for i in main_founders if i not in remove_these]
-    
-    #prints out chosen founders 
-    founder_gen = int(nx.get_node_attributes(main_family, name = 'Gen')[chosen_founder])
-    print('Chosen founder: ',chosen_founder, founder_gen)
-    
-    #takes sub family, relabels them, makes a list of successors and removes initial node
-    new_sub_family = relabel_family(main_family, sub_family)
-    
-    #list of decendants 
-    succ_sub_family = find_descendants(new_sub_family)
-    print('All dencendants: ', succ_sub_family)
-    
-    # a list of all the decendents that fit with our desired pereameters 
-    filtered_subs = []
-    for i in succ_sub_family:
-        sub_gen = int(nx.get_node_attributes(new_sub_family, name = 'Gen')[i])
-        if sub_gen == founder_gen:
-            filtered_subs.append(i)
-    print('filtered subs: ', filtered_subs)
-    
-    #cases if chosen sub is not defined a sub will be chosen at random
-    if chosen_sub == 'empty':
-        chosen_sub = np.random.choice(filtered_subs)
-    if chosen_sub not in succ_sub_family:
-        print(f'individual {chosen_sub} is not a suitable substitute.')
-        print('Please choose someone else')
-        print(f'possible options: {succ_sub_family}')
-        exit()    
+    # load both pedigrees with their Sex/Gen attributes
+    main_family = load_family(user_args.family1, user_args.profiles1)
+    sub_family = load_family(user_args.family2, user_args.profiles2)
+    u_output = user_args.output_prefix
+
+    chosen_founder = user_args.chosen_founder
+    chosen_sub = None if user_args.chosen_sub == 'empty' else user_args.chosen_sub
+    print('Chosen founder: ', chosen_founder,
+          int(main_family.nodes[chosen_founder]['Gen']))
+
+    # the join itself lives in join_families() so run_full_family_broadening.py can
+    # call it in memory; this command-line path reads, joins once and writes
+    try:
+        new_fam, chosen_sub = join_families(main_family, sub_family, chosen_founder,
+                                            chosen_sub=chosen_sub)
+    except NoSubstituteError as err:
+        # exit code 1 = "simulate a new satellite and retry", as before
+        print(err)
+        sys.exit(1)
     print('Substituted indiv: ', chosen_sub)
-    
-    #connect the two families onto one graph
-    new_fam = nx.compose(main_family , new_sub_family)
-  
-    nx.write_edgelist(new_fam, 'relabled_fam.nx')
-    
-    #make connection
-    replace_nodes(new_fam, new_sub_family, chosen_founder, chosen_sub)
-    
-    #creates output file name
-    nx.write_edgelist(new_fam, f'{u_output}.nx')
-    sex_dict = nx.get_node_attributes(new_fam, name='Sex')
-    gen_dict = nx.get_node_attributes(new_fam, name='Gen')
-    prof_df = pd.DataFrame(zip(sex_dict.keys(), sex_dict.values(), gen_dict.values()), columns=['ID', 'Sex', 'Gen'])
-    prof_df.to_csv(f"{u_output}_profiles.txt", sep='\t', index=False)
-    
-    #filtering out the largest family
-    out_fam = nx.read_edgelist(f'{u_output}.nx')
-    largest_cc = max(nx.connected_components(out_fam), key=len)
-    print('cc', largest_cc)
+
+    write_family(new_fam, u_output)

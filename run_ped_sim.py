@@ -303,7 +303,8 @@ if __name__ == '__main__':
 
     elif args.type_of_sim == 'run_full_family_broadening':
         fb_cmd = f'python scripts/run_full_family_broadening.py -c {args.census_filepath} -y {args.years_to_sample} ' \
-                      f'-mf {args.main_family} -mo {args.main_family_output_prefix} -o {args.output_prefix} -k {args.keep_families}'
+                      f'-mf {args.main_family} -mo {args.main_family_output_prefix} -o {args.output_prefix} -k {args.keep_families} ' \
+                      f'-s {args.seed_number}'
         subprocess.run([fb_cmd], shell = True)
 
     else:
